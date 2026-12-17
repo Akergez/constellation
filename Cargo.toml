@@ -1,0 +1,27 @@
+[package]
+name = "constellation"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+fiber = { git = "https://github.com/Akergez/gpui-mobile-components", rev = "742f81c2af64f6d1e80d0c028e387a0dbb51ce34", optional = true }
+gpui-kit = { version = "=0.7.0", optional = true }
+gpui-adaptive-colors = { git = "https://github.com/Akergez/gpui-adaptive-colors", branch = "main", optional = true }
+gpui-android-glue = { git = "https://github.com/Akergez/gpui-android-glue", tag = "v0.5.3", optional = true }
+# Keep Fiber icons available when the debug binary runs outside the build container.
+rust-embed = { version = "8", features = ["debug-embed"], optional = true }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = ["gui"]
+gui = ["dep:rust-embed", "dep:fiber", "dep:gpui-kit", "dep:gpui-adaptive-colors", "dep:gpui-android-glue"]
+
+[[bin]]
+name = "constellation"
+required-features = ["gui"]
+
+[profile.dev]
+debug = 0
