@@ -1,5 +1,7 @@
 # Constellation
 
+![Управление подсветкой Skydimo в Constellation](docs/constellation.png)
+
 Linux, Rust + [Fiber](https://github.com/Akergez/gpui-mobile-components). Луч захватывает экран и отдаёт уменьшенные кадры без кодирования. Constellation рассчитывает цвета 96 зон на CPU, сглаживает их и управляет Skydimo. HyperHDR не требуется. Раскладка `src/layout.json` встраивается при сборке. [Протокол Skydimo](https://github.com/awawa-dev/HyperHDR/blob/master/sources/led-drivers/serial/DriverSerialSkydimo.cpp): Ada, 00 00 60 (hex), 96 цветов RGB.
 
 ## Сборка
