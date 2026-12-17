@@ -1,12 +1,12 @@
-"""Extract only the pinned upstream helper. Never patch the developer's checkout."""
+"""Extract only the pinned Luch fork helper. Never patch the developer's checkout."""
 import os
 from pathlib import Path
 import subprocess as sp
 import tarfile
 from io import BytesIO
 
-REV = '0232677f5b469b1f0e5ae4ea690107b0c082ad11'
-URL = 'https://github.com/Luch-stream/luch-linux.git'
+REV = '38959e96086e2555ba577df034ae383b8ac73542'
+URL = 'https://github.com/Akergez/luch-linux.git'
 root = Path(__file__).resolve().parents[1]
 target = root / 'target'
 repo = Path(os.environ.get('LUCH_SRC', target / 'luch.git')).expanduser()
@@ -22,7 +22,3 @@ with tarfile.open(fileobj=BytesIO(archive)) as files:
 helper = source / 'luch-kms'
 # Start with upstream's dependency versions, then let Cargo prune unrelated workspace packages.
 (helper / 'Cargo.lock').write_bytes((source / 'Cargo.lock').read_bytes())
-sp.run(['git', 'apply', '--no-index', root / 'capture/raw-nv12.patch'], cwd=helper,
-       env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(source)}, check=True)
-if 'raw_packet(' not in (helper / 'src/kms.c').read_text():
-    raise SystemExit('Luch RAW patch not applied')

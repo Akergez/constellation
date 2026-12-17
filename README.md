@@ -6,15 +6,15 @@ Linux, Rust + [Fiber](https://github.com/Akergez/gpui-mobile-components). Луч
 
 ## Сборка
 
-Все команды из директории `constellation/`. На Bazzite с настроенным контейнером и локальной копией Луча:
+Все команды из директории `constellation/`. На Bazzite с настроенным контейнером:
 
 ```sh
-distrobox enter starshell-build -- make build LUCH_SRC="$HOME/wireless-monitor/luch-linux"
+distrobox enter starshell-build -- make build
 make test
-distrobox enter starshell-build -- make test-helper LUCH_SRC="$HOME/wireless-monitor/luch-linux"
+distrobox enter starshell-build -- make test-helper
 ```
 
-На обычной системе `make build` (или `make build PROFILE=release`). Без `LUCH_SRC` при первой сборке Git скачивает закреплённый коммит Луча с GitHub. Нужны Python 3.12+, Git, make, Rust, зависимости GPUI, C-компилятор, pkg-config и заголовки libdrm, EGL, GLES, libavcodec, libavutil, libva. Проверяйте совместимость динамических библиотек хоста и контейнера. Папку можно переносить без `target/`. Сборка GUI отдельно: `make gui`. Подробности в `capture/README.md`.
+На обычной системе `make build` (или `make build PROFILE=release`). При первой сборке Git скачивает [закреплённый коммит форка Луча](https://github.com/Akergez/luch-linux/tree/38959e96086e2555ba577df034ae383b8ac73542) с поддержкой RAW NV12 и Wireless Monitor. Для офлайн-сборки задайте `LUCH_SRC` с путём к локальному репозиторию, содержащему этот коммит. Нужны Python 3.12+, Git, make, Rust, зависимости GPUI, C-компилятор, pkg-config и заголовки libdrm, EGL, GLES, libavcodec, libavutil, libva. Проверяйте совместимость динамических библиотек хоста и контейнера. Папку можно переносить без `target/`. Сборка GUI отдельно: `make gui`. Подробности в `capture/README.md`.
 
 ## Первый запуск на хосте
 
