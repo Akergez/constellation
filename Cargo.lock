@@ -1116,11 +1116,13 @@ dependencies = [
 name = "constellation"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "fiber",
  "gpui-adaptive-colors",
  "gpui-android-glue",
  "gpui-kit",
  "libc",
+ "pkg-config",
  "rust-embed",
  "serde",
  "serde_json",

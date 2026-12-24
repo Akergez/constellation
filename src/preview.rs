@@ -1,17 +1,56 @@
+use constellation::strip::Layout;
 use fiber::Palette;
 use gpui_kit::{Bounds, Hsla, PathBuilder, Window, canvas, fill, point, prelude::*, px, rgb, size};
 
-// Physical order in layout.json: up the left edge, then clockwise from the top left.
-fn perimeter(i: usize) -> (usize, usize) {
-    match i {
-        0..=16 => (0, 17 - i),
-        17..=47 => (i - 16, 0),
-        48..=64 => (32, i - 47),
-        _ => (96 - i, 18),
+/// Physical order: up the left edge, then clockwise from the top left.
+/// Returns `(cx, cy, width, height)` in monitor illustration units.
+fn lamp_positions(layout: Layout) -> Vec<(f32, f32, f32, f32)> {
+    let mut lamps = Vec::with_capacity(layout.total());
+    let vertical_span = 170.;
+    let horizontal_span = 310.;
+
+    let left = layout.left as usize;
+    if left > 0 {
+        let h = ((vertical_span / left as f32) * 0.8).clamp(2., 8.);
+        for i in 0..left {
+            let cy = 180. - (i as f32 + 0.5) * vertical_span / left as f32;
+            lamps.push((5., cy, 5., h));
+        }
     }
+    let top = layout.top as usize;
+    if top > 0 {
+        let w = ((horizontal_span / top as f32) * 0.8).clamp(2., 8.);
+        for i in 0..top {
+            let cx = 10. + (i as f32 + 0.5) * horizontal_span / top as f32;
+            lamps.push((cx, 5., w, 5.));
+        }
+    }
+    let right = layout.right as usize;
+    if right > 0 {
+        let h = ((vertical_span / right as f32) * 0.8).clamp(2., 8.);
+        for i in 0..right {
+            let cy = 10. + (i as f32 + 0.5) * vertical_span / right as f32;
+            lamps.push((325., cy, 5., h));
+        }
+    }
+    let bottom = layout.bottom as usize;
+    if bottom > 0 {
+        let w = ((horizontal_span / bottom as f32) * 0.8).clamp(2., 8.);
+        for i in 0..bottom {
+            let cx = 320. - (i as f32 + 0.5) * horizontal_span / bottom as f32;
+            lamps.push((cx, 185., w, 5.));
+        }
+    }
+    lamps
 }
 
-pub fn monitor(colors: Vec<[u8; 3]>, palette: Palette, height: f32) -> impl IntoElement {
+pub fn monitor(
+    layout: Layout,
+    colors: Vec<[u8; 3]>,
+    palette: Palette,
+    height: f32,
+) -> impl IntoElement {
+    let lamps = lamp_positions(layout);
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -91,26 +130,12 @@ pub fn monitor(colors: Vec<[u8; 3]>, palette: Palette, height: f32) -> impl Into
                 ],
                 0x432c83,
             );
-            for i in 0..96 {
-                let (col, row) = perimeter(i);
-                let (w, h) = if col == 0 || col == 32 {
-                    (5., 8.)
-                } else {
-                    (8., 5.)
-                };
+            for (i, &(cx, cy, w, h)) in lamps.iter().enumerate() {
                 let light = colors
                     .get(i)
                     .map(|&[r, g, b]| ink(u32::from_be_bytes([0, r, g, b])))
                     .unwrap_or(palette.primary_container.opacity(0.42));
-                rect(
-                    window,
-                    5. + col as f32 * 10. - w / 2.,
-                    5. + row as f32 * 10. - h / 2.,
-                    w,
-                    h,
-                    2.,
-                    light,
-                );
+                rect(window, cx - w / 2., cy - h / 2., w, h, 2., light);
             }
         },
     )

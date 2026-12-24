@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Constellation
+GenericName=Screen Backlight
+Comment=Ambient LED strip backlight for Linux screens via Luch
+Exec=constellation
+Icon=app.akergez.Constellation
+Terminal=false
+Categories=Utility;HardwareSettings;
+Keywords=ambilight;backlight;led;skydimo;luch;rgb;
+StartupNotify=true
+StartupWMClass=app.akergez.Constellation

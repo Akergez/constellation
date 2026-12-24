@@ -1,0 +1,157 @@
+# Every commit is tested and built: the Linux x86_64 tarball, AppImage, and RPM
+# come out of every run as workflow artifacts. Releases are published only from
+# a version tag (`v1.2.3`) on a commit whose Cargo.toml and Cargo.lock say 1.2.3.
+#
+# A run:
+#   test      unit tests, formatting check, and GUI compilation check
+#   version   on a tag, verifies tag and Cargo.toml/Cargo.lock agree
+#   linux     builds x86_64 binary on Ubuntu 24.04 and packs tar.gz + AppImage
+#   rpm       builds x86_64 binary in Fedora and packs a native .rpm
+#   release   on a tag only: creates the GitHub Release with all packages attached
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CONSTELLATION_PROFILE: ${{ startsWith(github.ref, 'refs/tags/v') && 'dist' || 'release' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # ----------------------------------------------------------------- test
+
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-deps
+      - run: cargo fmt --check
+      - run: cargo test --locked --no-default-features --lib
+      - run: cargo check --locked
+
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: echo "version=$(build-aux/check-version.sh "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------- build
+
+  linux:
+    needs: [version, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/linux-deps
+        with:
+          extra: librsvg2-bin
+      - run: cargo build --profile "$CONSTELLATION_PROFILE" --locked
+      - run: build-aux/package-tarball.sh "${{ needs.version.outputs.version }}"
+      - name: Download linuxdeploy
+        run: |
+          curl -fsSL -o /tmp/linuxdeploy-x86_64.AppImage \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x /tmp/linuxdeploy-x86_64.AppImage
+      - run: build-aux/package-appimage.sh "${{ needs.version.outputs.version }}"
+        env:
+          LINUXDEPLOY: /tmp/linuxdeploy-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64
+          path: dist/*
+          retention-days: 30
+
+  rpm:
+    needs: [version, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: fedora:latest
+    steps:
+      - name: Fedora build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc gcc-c++ pkgconf-pkg-config rpm-build git curl ca-certificates \
+            libavcodec-free-devel libavutil-free-devel \
+            wayland-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel \
+            vulkan-loader-devel fontconfig-devel freetype-devel
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-fedora-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-fedora-${{ runner.arch }}-
+      - run: cargo build --profile "$CONSTELLATION_PROFILE" --locked
+      - run: build-aux/package-rpm.sh "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-rpm-x86_64
+          path: dist/*
+          retention-days: 30
+
+  # --------------------------------------------------------------- publish
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, linux, rpm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cat > notes.md <<NOTES
+          ## Install (Linux x86_64)
+
+          **AppImage** (self-contained, bundles FFmpeg):
+
+              chmod +x constellation-$VERSION-linux-x86_64.AppImage
+              ./constellation-$VERSION-linux-x86_64.AppImage
+
+          **RPM** (Fedora / Bazzite):
+
+              sudo dnf install ./constellation-$VERSION-1.x86_64.rpm
+
+          **Tarball** (install prefix layout; requires system FFmpeg, fontconfig, FreeType, Wayland/X11):
+
+              tar -xzf constellation-$VERSION-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
+
+          Screen capture requires [Luch for Linux](https://github.com/Luch-stream/luch-linux) with fast mode enabled.
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Constellation $VERSION" --notes-file notes.md

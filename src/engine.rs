@@ -1,8 +1,6 @@
-use constellation::{FRAME, H, W, decode, strip};
+use constellation::{Decoder, luch::Capture, strip};
 use std::{
     io::{self, Write},
-    net::Shutdown,
-    os::unix::net::UnixStream,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -25,13 +23,13 @@ pub struct Status {
 }
 
 pub struct Session {
-    socket: UnixStream,
+    capture: Option<Capture>,
     shared: Arc<Mutex<(Options, Status)>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        drop(self.capture.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -39,29 +37,22 @@ impl Drop for Session {
 }
 impl Session {
     pub fn start(opts: Options) -> io::Result<Self> {
-        let socket =
-            UnixStream::connect("/run/constellation-kms.sock").map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-                    io::Error::other("Сокет Луча недоступен. Запустите constellation-kms.socket.")
-                }
-                io::ErrorKind::PermissionDenied => io::Error::other(
-                    "Нет прав на сокет Луча. Проверьте владельца /run/constellation-kms.sock.",
-                ),
-                _ => e,
-            })?;
-        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let mut input = socket.try_clone()?;
+        let mut decoder = Decoder::new()?;
+        let (capture, mut control, mut input) = Capture::start()?;
         let shared = Arc::new(Mutex::new((opts, Status::default())));
         let state = shared.clone();
         let worker = thread::spawn(move || {
-            let mut nv = [0; FRAME];
-            let mut rgb = [0; W * H * 3];
+            let mut packet = Vec::new();
+            let mut rgb = Vec::new();
             let mut previous = Vec::<[f32; 3]>::new();
             let mut port = None;
             let mut retry = Instant::now();
             let mut ready = retry;
             let mut since = retry;
             let mut count = 0;
+            let mut decode_errors = 0u32;
+            let mut layout = opts.settings.strip;
+            let mut zones = layout.zones();
             let device = std::env::var("CONSTELLATION_PORT")
                 .unwrap_or_else(|_| "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0".into());
             let mut usb = String::new();
@@ -76,7 +67,7 @@ impl Session {
                 // Stay responsive to USB shutdown even when scanout stops producing frames.
                 let output = state.lock().unwrap().0.output;
                 if port.is_some() && (!output || last_frame.elapsed() >= Duration::from_secs(2)) {
-                    blackout(&mut port);
+                    blackout(&mut port, layout.total());
                     retry = Instant::now();
                     state.lock().unwrap().1.usb.clear();
                 }
@@ -89,23 +80,55 @@ impl Session {
                     -1 => break,
                     _ => (),
                 }
-                if let Err(e) = constellation::luch::read_frame(&mut input, &mut nv) {
-                    state.lock().unwrap().1.error = Some(match e.kind() {
-                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
-                            "Луч разорвал соединение. Проверьте журнал constellation-kms@*.service"
-                                .into()
-                        }
-                        _ => format!("Луч: {e}"),
-                    });
+                if let Err(e) = constellation::luch::read_packet(&mut input, &mut packet) {
+                    if e.kind() != io::ErrorKind::UnexpectedEof {
+                        let msg = format!("Luch: {e}");
+                        eprintln!("constellation: {msg}");
+                        state.lock().unwrap().1.error = Some(msg);
+                    }
                     break;
                 }
-                last_frame = Instant::now();
                 let opts = state.lock().unwrap().0;
+                if opts.settings.strip != layout {
+                    let old_total = layout.total();
+                    if opts.settings.strip.total() < old_total
+                        && let Some(file) = port.as_mut()
+                        && Instant::now() >= ready
+                    {
+                        let _ = file.write_all(&strip::packet(&vec![[0; 3]; old_total]));
+                    }
+                    layout = opts.settings.strip;
+                    zones = layout.zones();
+                    previous.clear();
+                }
+                let decoded =
+                    match decoder.decode(&packet, opts.test_level.is_none().then_some(&mut rgb)) {
+                        Ok(Some(dims)) => {
+                            decode_errors = 0;
+                            dims
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            decode_errors += 1;
+                            eprintln!(
+                                "constellation: H.264 decode error ({decode_errors}/10, {} B): {e}",
+                                packet.len()
+                            );
+                            if decode_errors >= 10 {
+                                let msg = format!("Luch: {e}");
+                                state.lock().unwrap().1.error = Some(msg);
+                                break;
+                            }
+                            decoder.flush();
+                            let _ = control.write_all(b"k").and_then(|()| control.flush());
+                            continue;
+                        }
+                    };
+                last_frame = Instant::now();
                 let mut colors = if let Some(level) = opts.test_level {
-                    vec![[level; 3]; 96]
+                    vec![[level; 3]; zones.len()]
                 } else {
-                    decode(&nv, &mut rgb);
-                    strip::sample(&rgb, W, H)
+                    strip::sample(&rgb, decoded.0, decoded.1, &zones)
                 };
                 previous.resize(colors.len(), [0.; 3]);
                 for (pixel, last) in colors.iter_mut().zip(&mut previous) {
@@ -116,7 +139,7 @@ impl Session {
                     }
                 }
                 if !opts.output {
-                    blackout(&mut port);
+                    blackout(&mut port, layout.total());
                     usb.clear();
                     retry = Instant::now();
                 } else if port.is_none() && Instant::now() >= retry {
@@ -125,17 +148,17 @@ impl Session {
                         Ok(file) => {
                             port = Some(file);
                             ready = Instant::now() + Duration::from_millis(250);
-                            usb = "Подключение".into();
+                            usb = "Connecting".into();
                         }
-                        Err(e) => usb = format!("Ошибка порта: {e}"),
+                        Err(e) => usb = format!("Serial port error: {e}"),
                     }
                 } else if let Some(file) = port.as_mut()
                     && Instant::now() >= ready
                 {
                     match file.write_all(&strip::packet(&colors)) {
-                        Ok(()) => usb = "Идёт передача".into(),
+                        Ok(()) => usb = "Sending colors".into(),
                         Err(e) => {
-                            usb = format!("Ошибка записи: {e}");
+                            usb = format!("Write failed: {e}");
                             port = None;
                             retry = Instant::now() + Duration::from_secs(3);
                         }
@@ -154,10 +177,10 @@ impl Session {
                     since = Instant::now();
                 }
             }
-            blackout(&mut port);
+            blackout(&mut port, layout.total());
         });
         Ok(Self {
-            socket,
+            capture: Some(capture),
             shared,
             worker: Some(worker),
         })
@@ -172,14 +195,14 @@ impl Session {
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
         {
-            return Err(io::Error::other("Захват Луча остановлен"));
+            return Err(self.capture.as_mut().expect("active capture").exit_error());
         }
         guard.0 = opts;
         Ok(guard.1.clone())
     }
 }
-fn blackout(port: &mut Option<std::fs::File>) {
+fn blackout(port: &mut Option<std::fs::File>, count: usize) {
     if let Some(mut file) = port.take() {
-        let _ = file.write_all(&strip::packet(&[[0; 3]; 96]));
+        let _ = file.write_all(&strip::packet(&vec![[0; 3]; count]));
     }
 }

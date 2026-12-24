@@ -1,3 +1,4 @@
+use crate::strip;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +38,7 @@ pub struct Settings {
     pub brightness: u8,
     pub smoothing: u8,
     pub color: Calibration,
+    pub strip: strip::Layout,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             brightness: 75,
             smoothing: 50,
             color: Calibration::default(),
+            strip: strip::Layout::default(),
         }
     }
 }
@@ -65,6 +68,7 @@ impl Settings {
         }
         settings.color.gain = settings.color.gain.map(|v| v.min(100));
         settings.color.gamma = settings.color.gamma.clamp(50, 300);
+        settings.strip = settings.strip.sanitize();
         settings
     }
 }
@@ -99,11 +103,17 @@ mod tests {
         let mut settings = Settings::load(b"[42,80]");
         assert_eq!((settings.brightness, settings.smoothing), (42, 80));
         assert_eq!(settings.color, Calibration::default());
+        assert_eq!(settings.strip, strip::Layout::default());
         settings.color.gain[2] = 82;
         settings.color.gamma = 135;
-        assert_eq!(
-            Settings::load(&serde_json::to_vec(&settings).unwrap()).color,
-            settings.color
-        );
+        settings.strip = strip::Layout {
+            top: 24,
+            bottom: 0,
+            left: 14,
+            right: 14,
+        };
+        let reloaded = Settings::load(&serde_json::to_vec(&settings).unwrap());
+        assert_eq!(reloaded.color, settings.color);
+        assert_eq!(reloaded.strip, settings.strip);
     }
 }

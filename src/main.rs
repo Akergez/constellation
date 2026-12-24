@@ -1,7 +1,10 @@
 mod engine;
 mod preview;
 
-use constellation::color::{Calibration, Settings};
+use constellation::{
+    color::{Calibration, Settings},
+    strip::{Layout as StripLayout, MAX_LEDS, MAX_SIDE},
+};
 use engine::{Options, Session, Status};
 use fiber::{
     ActivePalette, ActiveScale, AppFrame, ButtonGroup, Command, InputMode, Segments, Setting, Tabs,
@@ -9,7 +12,7 @@ use fiber::{
 };
 use gpui_adaptive_colors::Color;
 use gpui_kit::{
-    Bounds, Context, Render, Window, WindowBounds, WindowOptions,
+    Bounds, ClipboardItem, Context, Render, Window, WindowBounds, WindowOptions,
     component::{TitleBar, h_flex, v_flex},
     div,
     prelude::*,
@@ -27,15 +30,74 @@ use gpui_kit::{
 };
 use std::{path::PathBuf, time::Duration};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Controls,
+    Color,
+    Strip,
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Side {
+    const ALL: [Self; 4] = [Self::Top, Self::Bottom, Self::Left, Self::Right];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    const fn get(self, layout: StripLayout) -> u8 {
+        match self {
+            Self::Top => layout.top,
+            Self::Bottom => layout.bottom,
+            Self::Left => layout.left,
+            Self::Right => layout.right,
+        }
+    }
+
+    fn set(self, layout: &mut StripLayout, value: u8) -> u8 {
+        let clamped = value.min(layout.max_for(self.get(*layout)));
+        match self {
+            Self::Top => layout.top = clamped,
+            Self::Bottom => layout.bottom = clamped,
+            Self::Left => layout.left = clamped,
+            Self::Right => layout.right = clamped,
+        }
+        clamped
+    }
+}
+
 struct Dashboard {
     brightness: Entity<SliderState>,
     gains: [Entity<SliderState>; 3],
     gamma: Entity<SliderState>,
-    color_page: bool,
+    sides: [Entity<SliderState>; 4],
+    tab: Tab,
     session: Option<Session>,
     options: Options,
     status: Status,
     error: String,
+    copied: bool,
     config: PathBuf,
     save_error: String,
 }
@@ -66,6 +128,33 @@ impl Dashboard {
                 s.color.gain[i] = v as u8
             })
         });
+        let sides = std::array::from_fn(|i| {
+            let side = Side::ALL[i];
+            let initial = side.get(settings.strip) as f32;
+            let state = cx.new(|_| {
+                SliderState::new()
+                    .min(0.)
+                    .max(MAX_SIDE as f32)
+                    .step(1.)
+                    .default_value(initial)
+            });
+            cx.subscribe_in(&state, window, move |app, state, event, window, cx| {
+                match event {
+                    SliderEvent::Change(value) => {
+                        let requested = value.start().round() as u8;
+                        let clamped = side.set(&mut app.options.settings.strip, requested);
+                        if clamped != requested {
+                            state.update(cx, |s, cx| s.set_value(clamped as f32, window, cx));
+                        }
+                        app.refresh();
+                    }
+                    SliderEvent::Release(_) => app.save(),
+                }
+                cx.notify();
+            })
+            .detach();
+            state
+        });
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -89,7 +178,8 @@ impl Dashboard {
             brightness,
             gamma,
             gains,
-            color_page: false,
+            sides,
+            tab: Tab::Controls,
             session: None,
             options: Options {
                 settings,
@@ -98,6 +188,7 @@ impl Dashboard {
             },
             status: Status::default(),
             error: String::new(),
+            copied: false,
             config,
             save_error: String::new(),
         }
@@ -136,6 +227,8 @@ impl Dashboard {
                 Err(e) => {
                     self.session = None;
                     self.error = e.to_string();
+                    self.copied = false;
+                    eprintln!("constellation: {}", self.error);
                     self.options.output = false;
                     self.options.test_level = None;
                     self.status = Status::default();
@@ -152,17 +245,21 @@ impl Dashboard {
                 )
             })
             .err()
-            .map(|e| format!("Не удалось сохранить: {e}"))
+            .map(|e| format!("Could not save settings: {e}"))
             .unwrap_or_default();
     }
     fn set_capture(&mut self, on: bool) {
         self.error.clear();
+        self.copied = false;
         self.status = Status::default();
         self.session = None;
         if on {
             match Session::start(self.options) {
                 Ok(session) => self.session = Some(session),
-                Err(e) => self.error = e.to_string(),
+                Err(e) => {
+                    self.error = e.to_string();
+                    eprintln!("constellation: {}", self.error);
+                }
             }
         } else {
             self.options.output = false;
@@ -224,14 +321,14 @@ impl Dashboard {
                         h_flex()
                             .gap_3()
                             .child(Icon::new(Glyph::Sun).size(px(20.)).text_color(p.primary))
-                            .child("Яркость"),
+                            .child("Brightness"),
                     )
                     .child(
                         div()
                             .text_color(p.primary)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(rems(1.35))
-                            .child(format!("{} %", self.options.settings.brightness)),
+                            .child(format!("{}%", self.options.settings.brightness)),
                     ),
             )
             .child(div().px_1().child(slider))
@@ -247,8 +344,8 @@ impl Dashboard {
                 .pb_1()
                 .bg(p.surface_low)
                 .rounded(px(6.))
-                .when(name == "Красный", |d| d.rounded_t(px(24.)))
-                .when(name == "Гамма", |d| d.rounded_b(px(24.)))
+                .when(name == "Red", |d| d.rounded_t(px(24.)))
+                .when(name == "Gamma", |d| d.rounded_b(px(24.)))
                 .child(
                     h_flex().justify_between().child(name).child(
                         div()
@@ -270,10 +367,10 @@ impl Dashboard {
                             .text_size(cx.scale().small)
                             .text_color(p.primary)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Баланс белого"),
+                            .child("White balance"),
                     )
                     .child(ButtonGroup::new("reset-group").command(
-                        Command::new("reset-color", "Сбросить").on_trigger(move |window, cx| {
+                        Command::new("reset-color", "Reset").on_trigger(move |window, cx| {
                             reset.update(cx, |app, cx| {
                                 app.options.settings.color = Calibration::default();
                                 for state in app.gains.iter().chain([&app.gamma]) {
@@ -289,14 +386,138 @@ impl Dashboard {
             .child(
                 v_flex()
                     .gap(px(3.))
-                    .children(["Красный", "Зелёный", "Синий"].into_iter().enumerate().map(
-                        |(i, name)| control(name, format!("{} %", color.gain[i]), &self.gains[i]),
-                    ))
+                    .children(
+                        ["Red", "Green", "Blue"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                control(name, format!("{}%", color.gain[i]), &self.gains[i])
+                            }),
+                    )
                     .child(control(
-                        "Гамма",
-                        format!("{:.2}", color.gamma as f32 / 100.).replace('.', ","),
+                        "Gamma",
+                        format!("{:.2}", color.gamma as f32 / 100.),
                         &self.gamma,
                     )),
+            )
+    }
+    fn strip_layout(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let p = cx.palette();
+        let layout = self.options.settings.strip;
+        let reset = cx.entity();
+        let adjust = |index: usize, side: Side, delta: i16| {
+            let entity = cx.entity();
+            let id = if delta < 0 {
+                format!("{}-dec", side.id())
+            } else {
+                format!("{}-inc", side.id())
+            };
+            let current = side.get(layout);
+            let enabled = if delta < 0 {
+                current > 0
+            } else {
+                current < layout.max_for(current)
+            };
+            div()
+                .id(id)
+                .w(px(28.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(p.surface_container)
+                .text_color(if enabled {
+                    p.primary
+                } else {
+                    p.on_surface_variant
+                })
+                .when(!enabled, |d| d.opacity(0.4))
+                .when(enabled, |d| {
+                    d.cursor_pointer().on_click(move |_, window, cx| {
+                        entity.update(cx, |app, cx| {
+                            let next = side
+                                .get(app.options.settings.strip)
+                                .saturating_add_signed(delta as i8);
+                            let clamped = side.set(&mut app.options.settings.strip, next);
+                            app.sides[index]
+                                .update(cx, |s, cx| s.set_value(clamped as f32, window, cx));
+                            app.save();
+                            app.refresh();
+                            cx.notify();
+                        });
+                    })
+                })
+                .child(if delta < 0 { "−" } else { "+" })
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .pl_3()
+                    .child(
+                        div()
+                            .text_size(cx.scale().small)
+                            .text_color(p.primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("LEDs per side ({} / {MAX_LEDS})", layout.total())),
+                    )
+                    .child(ButtonGroup::new("reset-strip").command(
+                        Command::new("reset-strip-layout", "Reset").on_trigger(
+                            move |window, cx| {
+                                reset.update(cx, |app, cx| {
+                                    let default = StripLayout::default();
+                                    app.options.settings.strip = default;
+                                    for (i, side) in Side::ALL.into_iter().enumerate() {
+                                        app.sides[i].update(cx, |s, cx| {
+                                            s.set_value(side.get(default) as f32, window, cx)
+                                        });
+                                    }
+                                    app.save();
+                                    app.refresh();
+                                    cx.notify();
+                                })
+                            },
+                        ),
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .children(Side::ALL.into_iter().enumerate().map(|(i, side)| {
+                        v_flex()
+                            .px_5()
+                            .pt_2()
+                            .pb_1()
+                            .bg(p.surface_low)
+                            .rounded(px(6.))
+                            .when(i == 0, |d| d.rounded_t(px(24.)))
+                            .when(i == Side::ALL.len() - 1, |d| d.rounded_b(px(24.)))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(side.label())
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(adjust(i, side, -1))
+                                            .child(
+                                                div()
+                                                    .min_w(px(32.))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_color(p.primary)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(side.get(layout).to_string()),
+                                            )
+                                            .child(adjust(i, side, 1)),
+                                    ),
+                            )
+                            .child(div().px_1().child(Self::slider(&self.sides[i], cx)))
+                    })),
             )
     }
 }
@@ -311,29 +532,29 @@ impl Render for Dashboard {
         let stale = self.status.last.is_some_and(|t| t.elapsed().as_secs() >= 2);
         let live = active && !stale && self.status.frames > 0;
         let label = if !self.error.is_empty() {
-            "Не удалось запустить".to_owned()
+            "Failed to start".to_owned()
         } else if !active {
-            "Выключен".into()
+            "Off".into()
         } else if stale {
-            "Нет новых кадров".into()
+            "No new frames".into()
         } else if !live {
-            "Ожидание кадра".into()
+            "Waiting for first frame".into()
         } else {
-            format!("{} кадр/с", self.status.fps)
+            format!("{} FPS", self.status.fps)
         };
         let usb = if !self.options.output {
-            "Выключена"
+            "Off"
         } else if stale {
-            "Нет новых данных"
+            "No new data"
         } else if self.status.usb.is_empty() {
-            "Ожидание захвата"
+            "Waiting for capture"
         } else {
             &self.status.usb
         };
         let capture = cx.entity();
         let output = capture.clone();
         let smooth = capture.clone();
-        let kms = Toggle::new("kms", "Захват экрана", active)
+        let kms = Toggle::new("kms", "Screen capture", active)
             .description(label)
             .immediate(true)
             .on_change(move |on, _, cx| {
@@ -342,7 +563,7 @@ impl Render for Dashboard {
                     cx.notify();
                 })
             });
-        let strip = Toggle::new("usb", "Лента Skydimo", self.options.output)
+        let strip = Toggle::new("usb", "Skydimo LED strip", self.options.output)
             .description(usb.to_owned())
             .immediate(true)
             .on_change(move |on, _, cx| {
@@ -382,9 +603,9 @@ impl Render for Dashboard {
                 .child(div().flex_1().min_w_0().child(toggle))
         };
         let mode = Segments::new("smooth", self.options.settings.smoothing.to_string())
-            .segment("0", "Нет")
-            .segment("50", "Мягкое")
-            .segment("80", "Плавное")
+            .segment("0", "Off")
+            .segment("50", "Low")
+            .segment("80", "High")
             .on_change(move |key, _, cx| {
                 smooth.update(cx, |app, cx| {
                     app.options.settings.smoothing = key.parse().unwrap();
@@ -410,32 +631,51 @@ impl Render for Dashboard {
                 .text_color(p.primary)
                 .child(name)
         };
-        let notice = |text: String| {
-            div()
+        let copy_target = cx.entity();
+        let copied = self.copied;
+        let notice = move |id: &'static str, text: String| {
+            let to_copy = text.clone();
+            let target = copy_target.clone();
+            v_flex()
+                .id(id)
+                .gap_1()
                 .p_3()
                 .rounded(px(16.))
                 .text_size(scale.small)
                 .bg(p.error_container)
                 .text_color(p.on_error_container)
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(to_copy.clone()));
+                    target.update(cx, |app, cx| {
+                        app.copied = true;
+                        cx.notify();
+                    });
+                })
                 .child(text)
+                .child(
+                    div()
+                        .opacity(0.75)
+                        .child(if copied { "Copied" } else { "Click to copy" }),
+                )
         };
         let settings = v_flex()
             .min_w_0()
             .gap_3()
             .child(
                 v_flex()
-                    .child(heading("Подключение"))
+                    .child(heading("Connections"))
                     .child(
                         group()
                             .child(row(Glyph::Monitor, active, kms, true))
                             .child(row(Glyph::Cable, self.options.output, strip, false)),
                     )
                     .when(!self.error.is_empty(), |d| {
-                        d.child(notice(self.error.clone()))
+                        d.child(notice("capture-error", self.error.clone()))
                     }),
             )
             .child(
-                v_flex().child(heading("Настройки света")).child(
+                v_flex().child(heading("Lighting")).child(
                     group()
                         .child(
                             div()
@@ -453,24 +693,38 @@ impl Render for Dashboard {
                                 .bg(p.surface_low)
                                 .rounded_t(px(6.))
                                 .rounded_b(px(24.))
-                                .child(Setting::new("Сглаживание").below(mode)),
+                                .child(Setting::new("Smoothing").below(mode)),
                         ),
                 ),
             );
         let page = cx.entity();
         let pattern = cx.entity();
-        let navigation = Tabs::new("pages", if self.color_page { "color" } else { "main" })
-            .fill(true)
-            .tab("main", "Управление")
-            .tab("color", "Цвет")
-            .on_change(move |key, _, cx| {
-                page.update(cx, |app, cx| {
-                    app.color_page = key.as_ref() == "color";
+        let navigation = Tabs::new(
+            "pages",
+            match self.tab {
+                Tab::Controls => "main",
+                Tab::Color => "color",
+                Tab::Strip => "strip",
+            },
+        )
+        .fill(true)
+        .tab("main", "Controls")
+        .tab("color", "Color")
+        .tab("strip", "Strip")
+        .on_change(move |key, _, cx| {
+            page.update(cx, |app, cx| {
+                app.tab = match key.as_ref() {
+                    "color" => Tab::Color,
+                    "strip" => Tab::Strip,
+                    _ => Tab::Controls,
+                };
+                if app.tab != Tab::Color {
                     app.options.test_level = None;
-                    app.refresh();
-                    cx.notify();
-                })
-            });
+                }
+                app.refresh();
+                cx.notify();
+            })
+        });
         let test_mode = Segments::new(
             "test-mode",
             match self.options.test_level {
@@ -479,9 +733,9 @@ impl Render for Dashboard {
                 None => "screen",
             },
         )
-        .segment("screen", "Экран")
-        .segment("white", "Белый")
-        .segment("gray", "Серый")
+        .segment("screen", "Screen")
+        .segment("white", "White")
+        .segment("gray", "Gray")
         .on_change(move |key, _, cx| {
             pattern.update(cx, |app, cx| {
                 app.options.test_level = match key.as_ref() {
@@ -499,17 +753,19 @@ impl Render for Dashboard {
             .flex_1()
             .bg(p.surface)
             .rounded_b(px(24.))
-            .when_else(
-                self.color_page,
-                |d| d.rounded_tl(scale.radius_fab),
-                |d| d.rounded_tr(scale.radius_fab),
-            )
+            .when(self.tab == Tab::Controls, |d| {
+                d.rounded_tr(scale.radius_fab)
+            })
+            .when(self.tab == Tab::Color, |d| d.rounded_t(scale.radius_fab))
+            .when(self.tab == Tab::Strip, |d| d.rounded_tl(scale.radius_fab))
             .when(compact, |d| d.p_2())
             .when(!compact, |d| d.p_4())
-            .when_else(
-                self.color_page,
-                |d| {
-                    d.child(self.calibration(cx)).when_else(
+            .child(match self.tab {
+                Tab::Controls => settings.into_any_element(),
+                Tab::Color => v_flex()
+                    .gap_3()
+                    .child(self.calibration(cx))
+                    .when_else(
                         live,
                         |d| d.child(test_mode),
                         |d| {
@@ -519,18 +775,18 @@ impl Render for Dashboard {
                                         .px_3()
                                         .text_size(scale.small)
                                         .text_color(p.on_surface_variant)
-                                        .child("Для проверки цвета включите захват экрана"),
+                                        .child("Turn on screen capture to test colors."),
                                 )
                             } else {
-                                d.child(notice(self.error.clone()))
+                                d.child(notice("color-error", self.error.clone()))
                             }
                         },
                     )
-                },
-                |d| d.child(settings),
-            )
+                    .into_any_element(),
+                Tab::Strip => self.strip_layout(cx).into_any_element(),
+            })
             .when(!self.save_error.is_empty(), |d| {
-                d.child(notice(self.save_error.clone()))
+                d.child(notice("save-error", self.save_error.clone()))
             });
         let panel = v_flex()
             .min_w_0()
@@ -548,6 +804,7 @@ impl Render for Dashboard {
             .when(wide, |d| d.flex_1().px_5().py_8().gap_5())
             .when(!wide, |d| d.w_full().py_4().px_3().gap_2())
             .child(preview::monitor(
+                self.options.settings.strip,
                 if live {
                     self.status.colors.clone()
                 } else {
@@ -567,9 +824,9 @@ impl Render for Dashboard {
                     .text_size(scale.small)
                     .font_weight(FontWeight::MEDIUM)
                     .child(if live {
-                        "Предпросмотр подсветки"
+                        "Live preview".to_owned()
                     } else {
-                        "96 светодиодов"
+                        format!("{} LEDs", self.options.settings.strip.total())
                     }),
             );
         let content = div()
@@ -600,7 +857,7 @@ impl Render for Dashboard {
                                 .pl_2()
                                 .text_size(if compact { rems(1.65) } else { rems(2.) })
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Подсветка экрана"),
+                                .child("Screen backlight"),
                         )
                         .child(content),
                 ),
@@ -619,6 +876,7 @@ fn main() {
             gpui_android_glue::init(cx);
             fiber::init(InputMode::Pointer, cx);
             let options = WindowOptions {
+                app_id: Some("app.akergez.Constellation".into()),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(940.), px(628.)),
@@ -629,6 +887,6 @@ fn main() {
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Dashboard::new(window, cx))
             })
-            .expect("Открытие Constellation");
+            .expect("Failed to open Constellation");
         });
 }
